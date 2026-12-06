@@ -43,6 +43,21 @@ const RESPONSE_META: &str = "cf-cloudflared-response-meta";
 const CONTROL_STREAM: &str = "control-stream";
 const WEBSOCKET: &str = "websocket";
 const CONFIG_UPDATE: &str = "update-configuration";
+/// H2 应用层保活：每 PING_INTERVAL 发一次 PING，PING_TIMEOUT 内无 PONG 即判死。
+const PING_INTERVAL: Duration = Duration::from_secs(20);
+const PING_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// 周期性发 PING；仅在对端无响应（或连接出错）时返回，供调用方据此重连。
+pub(crate) async fn ping_keepalive(mut pp: h2::PingPong, interval: Duration, timeout: Duration) {
+    loop {
+        tokio::time::sleep(interval).await;
+        match tokio::time::timeout(timeout, pp.ping(h2::Ping::opaque())).await {
+            Ok(Ok(_)) => continue,
+            _ => return,
+        }
+    }
+}
+
 const RESPONSE_META_ORIGIN: &str = r#"{"src":"origin","flow_rate_limited":false}"#;
 
 /// 建立到 edge 的 H2 连接，跑控制流注册，然后持续接受 edge 发起的数据流请求。
@@ -65,7 +80,7 @@ pub async fn run(
     info!(%edge, "连接 Cloudflare edge (HTTP/2)");
     // 连接与 TLS 握手都带超时（官方 connectTimeout=30s / tlsTimeout=10s），
     // 并给 edge socket 开 TCP keepalive，NAT/网络切换后能发现死链重连，
-    // 避免"假在线"（HTTP/2 server 侧无法主动发 PING，TCP keepalive 是可行等价）。
+    // 避免"假在线"；应用层另有 H2 PING 保活（见 ping_keepalive）。
     let tcp = tokio::time::timeout(Duration::from_secs(30), TcpStream::connect(edge))
         .await
         .map_err(|_| anyhow::anyhow!("H2 TCP 拨号超时"))?
@@ -92,18 +107,33 @@ pub async fn run(
     let (tx, mut rx) = tokio::sync::mpsc::channel::<H2Request>(16);
     let driver = tokio::spawn(async move {
         let mut connection = connection;
+        // 应用层 PING 保活：TCP keepalive 在 NAT/中间设备静默丢包时检测慢，
+        // 周期性 H2 PING 能在 PING_INTERVAL + PING_TIMEOUT 内判定死链并触发重连。
+        // 必须与 accept 在同一个任务里 select，connection 才会被持续 poll、PING 才发得出去。
+        let keepalive: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> =
+            match connection.ping_pong() {
+                Some(pp) => Box::pin(ping_keepalive(pp, PING_INTERVAL, PING_TIMEOUT)),
+                None => Box::pin(std::future::pending()),
+            };
+        tokio::pin!(keepalive);
         loop {
-            match connection.accept().await {
-                Some(Ok(pair)) => {
-                    if tx.send(pair).await.is_err() {
+            tokio::select! {
+                accepted = connection.accept() => match accepted {
+                    Some(Ok(pair)) => {
+                        if tx.send(pair).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Err(e)) => {
+                        warn!(%e, "HTTP/2 accept 出错");
                         break;
                     }
-                }
-                Some(Err(e)) => {
-                    warn!(%e, "HTTP/2 accept 出错");
+                    None => break,
+                },
+                _ = &mut keepalive => {
+                    warn!("HTTP/2 PING 无响应，判定与 edge 的连接已死");
                     break;
                 }
-                None => break,
             }
         }
     });
@@ -987,4 +1017,54 @@ fn header<R>(request: &Request<R>, name: &str) -> Option<String> {
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// 对端正常响应 PING：keepalive 不应返回。
+    #[tokio::test]
+    async fn ping_keepalive_stays_alive_with_responsive_peer() {
+        let (a, b) = tokio::io::duplex(64 * 1024);
+        // client 端被持续 poll，会自动回 PONG。
+        tokio::spawn(async move {
+            let (_send, conn) = ::h2::client::handshake(b).await.unwrap();
+            let _ = conn.await;
+        });
+        let mut server = ::h2::server::handshake(a).await.unwrap();
+        let pp = server.ping_pong().unwrap();
+        let ka = ping_keepalive(pp, Duration::from_millis(20), Duration::from_millis(500));
+        tokio::pin!(ka);
+        let res = tokio::time::timeout(Duration::from_millis(300), async {
+            tokio::select! {
+                _ = &mut ka => "dead",
+                _ = async { while server.accept().await.is_some() {} } => "closed",
+            }
+        })
+        .await;
+        assert!(res.is_err(), "对端响应时不应判死，实际: {res:?}");
+    }
+
+    /// 对端握手后不再被 poll（模拟 NAT 静默丢包）：PING 超时，keepalive 返回。
+    #[tokio::test]
+    async fn ping_keepalive_detects_dead_peer() {
+        let (a, b) = tokio::io::duplex(64 * 1024);
+        let (send, conn) = ::h2::client::handshake(b).await.unwrap_or_else(|_| panic!());
+        // 不 poll client 连接 → 永远不会 PONG。
+        let _hold = (send, conn);
+        let mut server = ::h2::server::handshake(a).await.unwrap();
+        let pp = server.ping_pong().unwrap();
+        let ka = ping_keepalive(pp, Duration::from_millis(20), Duration::from_millis(100));
+        tokio::pin!(ka);
+        let res = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::select! {
+                _ = &mut ka => "dead",
+                _ = async { while server.accept().await.is_some() {} } => "closed",
+            }
+        })
+        .await;
+        assert_eq!(res.unwrap(), "dead");
+    }
 }

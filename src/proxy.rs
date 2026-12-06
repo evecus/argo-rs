@@ -895,3 +895,36 @@ where
     writer.flush().await?;
     Ok(())
 }
+
+#[cfg(test)]
+mod body_tests {
+    use super::*;
+
+    /// edge 裸流 → origin 标准 chunked：每块带十六进制长度，以 0 块收尾。
+    #[tokio::test]
+    async fn chunked_upload_is_reframed() {
+        let data = vec![b'x'; 70_000]; // 超过 64KB 缓冲，至少分两块
+        let mut reader = &data[..];
+        let mut out = Vec::new();
+        forward_body_chunked(&mut reader, &mut out).await.unwrap();
+        assert!(out.ends_with(b"0\r\n\r\n"));
+        // 用 origin::copy_chunked 反解析，应还原原始字节（往返一致）。
+        let mut r = tokio::io::BufReader::new(&out[..]);
+        let mut decoded: Vec<u8> = Vec::new();
+        crate::origin::copy_chunked(&mut r, &mut futures::io::Cursor::new(&mut decoded)).await.unwrap();
+        assert_eq!(decoded, data);
+    }
+
+    #[tokio::test]
+    async fn empty_chunked_upload_is_just_terminator() {
+        let mut reader: &[u8] = b"";
+        let mut out = Vec::new();
+        forward_body_chunked(&mut reader, &mut out).await.unwrap();
+        assert_eq!(out, b"0\r\n\r\n");
+    }
+
+    #[test]
+    fn sanitize_strips_crlf() {
+        assert_eq!(sanitize_header("a\r\nX-Evil: 1"), "aX-Evil: 1");
+    }
+}

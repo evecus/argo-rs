@@ -154,6 +154,6 @@ cargo build --release
 
 - 数据面为精简 HTTP/1.1 反代 + WebSocket 升级/双向透传 + TCP-over-WS 裸字节隧道（本地 TCP 侧终止 WS 帧），QUIC 与 HTTP/2 两条传输均已实测；未实现 UDP datagram（WARP routing）、unix socket、socks-proxy
 - HTTP/HTTPS 的 WebSocket 透传为逐字节 copy，不做帧解析/压缩扩展（permessage-deflate 由 origin 自行协商）；只有 `tcp://` 等本地 TCP 服务会在 cloudflared 侧解析 WS 帧
-- 未实现自动更新、指标上报
+- 未实现自动更新；HTTP/2 传输带应用层 PING 保活（20s 间隔，10s 无响应判死重连）
 - H2 数据面按官方头序列化规则处理；`auto` 模式 QUIC 只试前 2 个 edge 以保证回退及时（强制 `--protocol quic` 才遍历全部）
 - 注销时 edge 收到请求后立即断开控制流、不回正常 response：QUIC 下 capnp 报 `Disconnected`、H2 下报 `stream closed`，本实现均识别为「注销已接受」

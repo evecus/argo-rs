@@ -43,6 +43,11 @@ const QUIC_FALLBACK_COOLDOWN: Duration = Duration::from_secs(300);
 const STAGGER: Duration = Duration::from_secs(1);
 const MAX_BACKOFF_SECS: u64 = 60;
 
+/// auto 模式下，QUIC 在注册前连续失败达到阈值才临时回退 H2。
+fn should_fallback(use_quic: bool, protocol: Protocol, failures: u32) -> bool {
+    use_quic && protocol == Protocol::Auto && failures >= QUIC_FAILS_BEFORE_FALLBACK
+}
+
 /// 必须在 LocalSet 内运行（capnp-rpc 依赖 spawn_local）。仅在 `shutdown` 后返回。
 pub async fn run_connection(idx: usize, shared: Arc<Shared>, shutdown: CancellationToken) {
     if idx > 0 {
@@ -107,7 +112,7 @@ pub async fn run_connection(idx: usize, shared: Arc<Shared>, shutdown: Cancellat
             failures = 0;
         } else {
             failures += 1;
-            if use_quic && shared.protocol == Protocol::Auto && failures >= QUIC_FAILS_BEFORE_FALLBACK {
+            if should_fallback(use_quic, shared.protocol, failures) {
                 prefer_h2_until = Some(Instant::now() + QUIC_FALLBACK_COOLDOWN);
                 warn!(
                     cooldown_secs = QUIC_FALLBACK_COOLDOWN.as_secs(),
@@ -130,4 +135,19 @@ pub async fn run_connection(idx: usize, shared: Arc<Shared>, shutdown: Cancellat
         }
     }
     info!("连接任务已退出");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fallback_only_in_auto_after_threshold() {
+        assert!(!should_fallback(true, Protocol::Auto, 1));
+        assert!(should_fallback(true, Protocol::Auto, 2));
+        // 强制 quic / http2、或本次本来就是 H2：不触发回退。
+        assert!(!should_fallback(true, Protocol::Quic, 10));
+        assert!(!should_fallback(false, Protocol::Auto, 10));
+        assert!(!should_fallback(false, Protocol::Http2, 10));
+    }
 }
