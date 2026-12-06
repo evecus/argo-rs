@@ -19,6 +19,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: musl-x86_64-clippy
+      
+      - name: Install tools
+        run: sudo apt-get update && sudo apt-get install -y capnproto pkg-config libssl-dev
 
       - name: Clippy
         run: cargo clippy --all-targets --locked -- -D warnings

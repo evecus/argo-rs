@@ -18,6 +18,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: musl-x86_64-test
+      
+      - name: Install tools
+        run: sudo apt-get update && sudo apt-get install -y capnproto pkg-config libssl-dev
 
       - name: Run tests
         run: cargo test --locked
