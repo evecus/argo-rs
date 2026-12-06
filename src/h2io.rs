@@ -11,7 +11,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 fn other<E: std::error::Error + Send + Sync + 'static>(e: E) -> io::Error {
-    io::Error::new(io::ErrorKind::Other, e)
+    io::Error::other(e)
 }
 
 /// 把 h2::RecvStream 包成 futures::AsyncRead。
@@ -108,15 +108,15 @@ impl futures::AsyncWrite for H2Writer {
         // 但为避免无界缓冲，先把待写长度登记为预留容量，再等窗口就绪。
         self.inner.reserve_capacity(data.len());
         match self.inner.poll_capacity(cx) {
-            Poll::Pending => return Poll::Pending,
+            Poll::Pending => Poll::Pending,
             Poll::Ready(None) => {
-                return Poll::Ready(Err(io::Error::new(
+                Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::BrokenPipe,
                     "h2 stream closed",
-                )));
+                )))
             }
             Poll::Ready(Some(Err(e))) => {
-                return Poll::Ready(Err(other(e)));
+                Poll::Ready(Err(other(e)))
             }
             Poll::Ready(Some(Ok(capacity))) => {
                 if capacity == 0 {

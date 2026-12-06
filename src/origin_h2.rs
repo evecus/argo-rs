@@ -328,10 +328,10 @@ pub async fn wait_response(response_fut: h2::client::ResponseFuture) -> Result<(
     let headers: Vec<(String, String)> = response
         .headers()
         .iter()
-        .filter_map(|(name, value)| {
+        .map(|(name, value)| {
             let name = name.as_str().to_string();
             let value = String::from_utf8_lossy(value.as_bytes()).into_owned();
-            Some((name, value))
+            (name, value)
         })
         .collect();
     debug!(status, headers = headers.len(), "收到 origin h2 响应头");

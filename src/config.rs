@@ -159,7 +159,7 @@ impl Rule {
                     // 一级子域：`.suffix` 之前的标签里不能再有 `.`
                     && !host[..host.len() - suffix.len()].contains('.')
             });
-        host_ok && self.path.as_ref().map_or(true, |re| re.is_match(path))
+        host_ok && self.path.as_ref().is_none_or(|re| re.is_match(path))
     }
 }
 

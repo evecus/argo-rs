@@ -14,6 +14,7 @@ use tracing::{info, warn};
 
 /// 跑一条 QUIC 隧道连接。`shutdown` 触发时注销、等在途请求收尾并返回 Ok；
 /// 与 edge 断开则返回 Err，由上层负责重连。注册成功时调用一次 `on_registered`。
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
     edge: SocketAddr,
     conn_index: u8,

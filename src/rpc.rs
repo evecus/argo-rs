@@ -24,7 +24,6 @@ impl std::error::Error for FatalRegistration {}
 pub struct ConnectionInfo {
     pub uuid: Vec<u8>,
     pub location: String,
-    pub remotely_managed: bool,
 }
 
 pub struct Registration {
@@ -129,7 +128,6 @@ impl Registration {
                 Ok(ConnectionInfo {
                     uuid: details.get_uuid()?.to_vec(),
                     location: details.get_location_name()?.to_string()?,
-                    remotely_managed: details.get_tunnel_is_remotely_managed(),
                 })
             }
         }

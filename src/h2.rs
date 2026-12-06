@@ -6,6 +6,7 @@
 //!   - control-stream：控制流，在其请求/响应体上跑 Cap'n Proto 注册 RPC
 //!   - websocket：WebSocket 升级
 //!   - (空)：普通 HTTP
+//!
 //! 用户 HTTP/1 头被序列化进 `cf-cloudflared-request-headers`，响应头序列化进
 //! `cf-cloudflared-response-headers`（base64 RawStd，`key:value;` 串接）。
 
@@ -61,6 +62,7 @@ pub(crate) async fn ping_keepalive(mut pp: h2::PingPong, interval: Duration, tim
 const RESPONSE_META_ORIGIN: &str = r#"{"src":"origin","flow_rate_limited":false}"#;
 
 /// 建立到 edge 的 H2 连接，跑控制流注册，然后持续接受 edge 发起的数据流请求。
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
     edge: SocketAddr,
     conn_index: u8,

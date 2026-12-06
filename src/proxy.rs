@@ -316,7 +316,7 @@ async fn serve_http(reader: &mut EdgeReader, writer: &mut EdgeWriter, info: Requ
     // 读响应头失败时：无请求体的请求（GET/HEAD 等）整个请求已发完，
     // "origin 关闭连接于响应头之前" 多为复用了已被 origin 关闭的空闲连接，
     // 用全新连接重试一次是安全的；有请求体的请求无法安全重放，直接 502。
-    let mut head = match origin::read_head(&mut conn).await {
+    let head = match origin::read_head(&mut conn).await {
         Ok(h) => h,
         Err(e) if matches!(body, ReqBody::None) && e.to_string().contains("关闭了连接") => {
             debug!(error = format!("{e:#}"), "origin 空闲连接已被对端关闭，用新连接重试");
@@ -789,7 +789,10 @@ fn append_request_headers(out: &mut String, metadata: &[Meta], http_mode: bool, 
 }
 
 /// 从字节流中解析 HTTP 响应：状态行 / 响应头列表 / body。
-pub(crate) fn parse_http_response(response: &[u8]) -> Result<(u16, Vec<(String, String)>, &[u8])> {
+/// 解析结果：状态码、响应头列表、头部之后的剩余字节。
+pub(crate) type ParsedResponse<'a> = (u16, Vec<(String, String)>, &'a [u8]);
+
+pub(crate) fn parse_http_response(response: &[u8]) -> Result<ParsedResponse<'_>> {
     let split = response
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
@@ -864,7 +867,7 @@ async fn write_connect_response(
         status_meta.set_val(status_text.as_str());
         for (i, (name, value)) in headers.iter().enumerate() {
             let mut meta = list.reborrow().get(i as u32 + 1);
-            meta.set_key(&format!("HttpHeader:{}", name));
+            meta.set_key(format!("HttpHeader:{}", name));
             meta.set_val(value);
         }
     }
