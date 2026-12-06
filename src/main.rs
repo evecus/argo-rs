@@ -15,6 +15,7 @@ mod h2;
 mod h2io;
 mod metrics;
 mod origin;
+mod origin_h2;
 mod proxy;
 mod quic;
 mod rpc;

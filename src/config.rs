@@ -42,6 +42,9 @@ pub struct OriginSettings {
     pub disable_chunked_encoding: bool,
     /// keep-alive 连接的空闲超时（官方 keepAliveTimeout，默认 90s）。
     pub keep_alive_timeout: Duration,
+    /// 与 origin 之间使用 HTTP/2（官方 http2Origin / Go ForceAttemptHTTP2）。
+    /// 仅 HTTPS 回源生效（Go transport 经 ALPN h2 协商；明文回源仍是 HTTP/1.1）。
+    pub http2_origin: bool,
 }
 
 impl Default for OriginSettings {
@@ -52,6 +55,7 @@ impl Default for OriginSettings {
             tcp_keep_alive: Duration::from_secs(30),
             disable_chunked_encoding: false,
             keep_alive_timeout: Duration::from_secs(90),
+            http2_origin: false,
         }
     }
 }
@@ -188,6 +192,8 @@ struct OriginRequestJson {
     keep_alive_timeout: Option<String>,
     #[serde(default, rename = "disableChunkedEncoding")]
     disable_chunked_encoding: bool,
+    #[serde(default, rename = "http2Origin")]
+    http2_origin: bool,
 }
 
 /// 合并全局与单条规则的 originRequest 参数（单条优先）。
@@ -231,6 +237,8 @@ fn merged_request_config(
     }
     settings.disable_chunked_encoding = rule.map(|o| o.disable_chunked_encoding).unwrap_or(false)
         || global.map(|o| o.disable_chunked_encoding).unwrap_or(false);
+    settings.http2_origin = rule.map(|o| o.http2_origin).unwrap_or(false)
+        || global.map(|o| o.http2_origin).unwrap_or(false);
     (tls, settings)
 }
 

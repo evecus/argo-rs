@@ -33,7 +33,6 @@ webpki-roots = "1.0.12"
 
 [build-dependencies]
 capnpc = "0.20"
-
 [profile.release]
 lto = true
 codegen-units = 1

@@ -246,6 +246,10 @@ async fn read_and_dispatch(
 /// （Content-Length / chunked / EOF）逐块流式回传 edge，内存占用不随文件大小增长。
 /// 支持 Expect: 100-continue 与 Transfer-Encoding: chunked 的上传请求。
 async fn serve_http(reader: &mut EdgeReader, writer: &mut EdgeWriter, info: RequestInfo) -> Result<()> {
+    // http2Origin（官方 ForceAttemptHTTP2）：仅 HTTPS 回源走 h2，明文回源仍是 HTTP/1.1。
+    if info.settings.http2_origin && info.tls.is_some() {
+        return serve_http_h2_origin(reader, writer, info).await;
+    }
     let body = req_body_framing(&info.metadata);
     let expect_continue = meta_header(&info.metadata, "Expect")
         .map(|v| v.eq_ignore_ascii_case("100-continue"))
@@ -309,8 +313,39 @@ async fn serve_http(reader: &mut EdgeReader, writer: &mut EdgeWriter, info: Requ
         return Ok(());
     }
 
-    let head = match origin::read_head(&mut conn).await {
+    // 读响应头失败时：无请求体的请求（GET/HEAD 等）整个请求已发完，
+    // "origin 关闭连接于响应头之前" 多为复用了已被 origin 关闭的空闲连接，
+    // 用全新连接重试一次是安全的；有请求体的请求无法安全重放，直接 502。
+    let mut head = match origin::read_head(&mut conn).await {
         Ok(h) => h,
+        Err(e) if matches!(body, ReqBody::None) && e.to_string().contains("关闭了连接") => {
+            debug!(error = format!("{e:#}"), "origin 空闲连接已被对端关闭，用新连接重试");
+            drop(conn);
+            let mut fresh = match info.endpoint.connect(info.tls.as_ref(), &info.settings).await {
+                Ok(c) => c,
+                Err(e2) => {
+                    warn!(error = format!("{e2:#}"), "origin 请求失败，返回 502");
+                    write_error(writer, 502, &format!("origin 请求失败: {e2:#}")).await?;
+                    return Ok(());
+                }
+            };
+            if let Err(e2) = send_head(&mut fresh, &head).await {
+                warn!(error = format!("{e2:#}"), "origin 请求失败，返回 502");
+                write_error(writer, 502, &format!("origin 请求失败: {e2:#}")).await?;
+                return Ok(());
+            }
+            match origin::read_head(&mut fresh).await {
+                Ok(h) => {
+                    conn = fresh;
+                    h
+                }
+                Err(e2) => {
+                    warn!(error = format!("{e2:#}"), "origin 请求失败，返回 502");
+                    write_error(writer, 502, &format!("origin 请求失败: {e2:#}")).await?;
+                    return Ok(());
+                }
+            }
+        }
         Err(e) => {
             warn!(error = format!("{e:#}"), "origin 请求失败，返回 502");
             write_error(writer, 502, &format!("origin 请求失败: {e:#}")).await?;
@@ -318,6 +353,101 @@ async fn serve_http(reader: &mut EdgeReader, writer: &mut EdgeWriter, info: Requ
         }
     };
     respond(writer, &info, conn, head).await
+}
+
+/// http2Origin 路径（QUIC edge）：请求头/体经 h2 发往 origin（单连接多路复用），
+/// 响应体以流结束为界统一透传。请求体分帧语义与 HTTP/1.1 路径一致：
+/// Content-Length 精确转发；chunked 透传原始字节到 EOF（h2 无 chunked 概念）；
+/// disableChunkedEncoding 时先缓冲再按定长发送。
+async fn serve_http_h2_origin(
+    reader: &mut EdgeReader,
+    writer: &mut EdgeWriter,
+    info: RequestInfo,
+) -> Result<()> {
+    let body = req_body_framing(&info.metadata);
+    let buffered = if info.settings.disable_chunked_encoding && matches!(body, ReqBody::Chunked) {
+        match buffer_edge_body(&mut *reader).await {
+            Ok(b) => Some(b),
+            Err(e) => {
+                warn!(error = format!("{e:#}"), "缓冲请求体失败，返回 502");
+                write_error(writer, 502, &format!("origin 请求失败: {e:#}")).await?;
+                return Ok(());
+            }
+        }
+    } else {
+        None
+    };
+
+    let content_length = match &buffered {
+        Some(b) => Some(b.len() as u64),
+        None => match body {
+            ReqBody::None => Some(0),
+            ReqBody::Length(n) => Some(n),
+            ReqBody::Chunked => None,
+        },
+    };
+
+    let (mut body_w, resp_fut) = match crate::origin_h2::send_request(
+        &info.endpoint,
+        info.tls.as_ref(),
+        &info.settings,
+        &info.method,
+        &info.path,
+        &info.host,
+        &info.metadata,
+        content_length,
+    )
+    .await
+    {
+        Ok(x) => x,
+        Err(e) => {
+            warn!(error = format!("{e:#}"), "origin h2 请求失败，返回 502");
+            write_error(writer, 502, &format!("origin 请求失败: {e:#}")).await?;
+            return Ok(());
+        }
+    };
+
+    let sent = if let Some(b) = &buffered {
+        TokioWriteExt::write_all(&mut body_w, b)
+            .await
+            .context("发送请求体到 origin 失败")
+            .map(|_| ())
+    } else {
+        match body {
+            ReqBody::None => Ok(()),
+            ReqBody::Length(n) => forward_body_exact(&mut *reader, &mut body_w, n).await,
+            ReqBody::Chunked => crate::origin_h2::forward_body_until_eof(&mut *reader, &mut body_w).await,
+        }
+    };
+    if let Err(e) = sent {
+        warn!(error = format!("{e:#}"), "转发请求体失败，返回 502");
+        write_error(writer, 502, &format!("origin 请求失败: {e:#}")).await?;
+        return Ok(());
+    }
+    if let Err(e) = TokioWriteExt::shutdown(&mut body_w).await {
+        warn!(error = format!("{e:#}"), "结束 origin h2 请求体失败，返回 502");
+        write_error(writer, 502, &format!("origin 请求失败: {e:#}")).await?;
+        return Ok(());
+    }
+
+    let (head, mut resp_body) = match crate::origin_h2::wait_response(resp_fut).await {
+        Ok(x) => x,
+        Err(e) => {
+            warn!(error = format!("{e:#}"), "origin h2 响应失败，返回 502");
+            write_error(writer, 502, &format!("origin 请求失败: {e:#}")).await?;
+            return Ok(());
+        }
+    };
+
+    // 分帧判定只用于响应头过滤（h2 响应若带 content-length 则保留原值）；
+    // body 一律读到流结束（h2 的 EOS 是权威边界）。
+    let framing = origin::classify(&head, &info.method);
+    let headers = origin::forward_headers(&head, framing);
+    write_connect_response(writer, head.status, &headers).await?;
+    writer.flush().await?;
+
+    let mut sink = writer.compat_write();
+    origin::copy_until_eof(&mut resp_body, &mut sink).await
 }
 
 /// 响应回传的公共尾部：分类分帧 → 写 ConnectResponse → 流式转发响应体 → 连接回池。

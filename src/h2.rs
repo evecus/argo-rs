@@ -434,6 +434,10 @@ async fn serve_http(
     recv: RecvStream,
     respond: SendResponse<Bytes>,
 ) -> Result<()> {
+    // http2Origin（官方 ForceAttemptHTTP2）：仅 HTTPS 回源走 h2，明文回源仍是 HTTP/1.1。
+    if req.settings.http2_origin && req.tls.is_some() {
+        return serve_http_h2_origin(req, recv, respond).await;
+    }
     let OriginRequest {
         method,
         path,
@@ -527,6 +531,115 @@ async fn serve_http(
         }
     };
     respond_with(conn, head, &req, respond).await
+}
+
+/// http2Origin 路径（H2 edge fallback）：请求头/体经 h2 发往 origin，
+/// 响应体以流结束为界透传。语义与 QUIC 路径的 serve_http_h2_origin 一致。
+async fn serve_http_h2_origin(
+    req: OriginRequest<'_>,
+    recv: RecvStream,
+    respond: SendResponse<Bytes>,
+) -> Result<()> {
+    let OriginRequest {
+        method,
+        path,
+        host,
+        headers,
+        endpoint,
+        tls,
+        settings,
+    } = req;
+
+    let body = req_body_framing(headers);
+    let mut edge = H2Reader::new(recv).compat();
+    let buffered = if settings.disable_chunked_encoding && matches!(body, ReqBody::Chunked) {
+        match proxy_buffer_edge_body(&mut edge).await {
+            Ok(b) => Some(b),
+            Err(e) => {
+                warn!(error = format!("{e:#}"), "缓冲请求体失败，返回 502");
+                metrics::track_error();
+                let send_stream = write_h2_response(respond, 502, &[], b"origin request failed", false).await?;
+                drop(send_stream);
+                return Ok(());
+            }
+        }
+    } else {
+        None
+    };
+
+    let content_length = match &buffered {
+        Some(b) => Some(b.len() as u64),
+        None => match body {
+            ReqBody::None => Some(0),
+            ReqBody::Length(n) => Some(n),
+            ReqBody::Chunked => None,
+        },
+    };
+
+    let (mut body_w, resp_fut) =
+        match crate::origin_h2::send_request(&endpoint, tls, settings, method, path, host, headers, content_length)
+            .await
+        {
+            Ok(x) => x,
+            Err(e) => {
+                warn!(error = format!("{e:#}"), "origin h2 请求失败，返回 502");
+                metrics::track_error();
+                let send_stream = write_h2_response(respond, 502, &[], b"origin request failed", false).await?;
+                drop(send_stream);
+                return Ok(());
+            }
+        };
+
+    let sent = if let Some(b) = &buffered {
+        tokio::io::AsyncWriteExt::write_all(&mut body_w, b)
+            .await
+            .context("发送请求体到 origin 失败")
+            .map(|_| ())
+    } else {
+        match body {
+            ReqBody::None => Ok(()),
+            ReqBody::Length(n) => crate::proxy::forward_body_exact(&mut edge, &mut body_w, n).await,
+            ReqBody::Chunked => crate::origin_h2::forward_body_until_eof(&mut edge, &mut body_w).await,
+        }
+    };
+    if let Err(e) = sent {
+        warn!(error = format!("{e:#}"), "转发请求体失败，返回 502");
+        metrics::track_error();
+        let send_stream = write_h2_response(respond, 502, &[], b"origin request failed", false).await?;
+        drop(send_stream);
+        return Ok(());
+    }
+    if let Err(e) = tokio::io::AsyncWriteExt::shutdown(&mut body_w).await {
+        warn!(error = format!("{e:#}"), "结束 origin h2 请求体失败，返回 502");
+        metrics::track_error();
+        let send_stream = write_h2_response(respond, 502, &[], b"origin request failed", false).await?;
+        drop(send_stream);
+        return Ok(());
+    }
+
+    let (head, mut resp_body) = match crate::origin_h2::wait_response(resp_fut).await {
+        Ok(x) => x,
+        Err(e) => {
+            warn!(error = format!("{e:#}"), "origin h2 响应失败，返回 502");
+            metrics::track_error();
+            let send_stream = write_h2_response(respond, 502, &[], b"origin request failed", false).await?;
+            drop(send_stream);
+            return Ok(());
+        }
+    };
+
+    let framing = origin::classify(&head, method);
+    let content_length = match framing {
+        origin::Framing::Length(n) => Some(n.to_string()),
+        _ => None,
+    };
+    let fwd = origin::forward_headers(&head, framing);
+    let send_stream = write_h2_streaming_head(respond, head.status, &fwd, content_length.as_deref()).await?;
+    let mut h2w = H2Writer::new(send_stream);
+    // h2 响应体一律读到流结束（EOS 是权威边界）。
+    origin::copy_until_eof(&mut resp_body, &mut h2w).await?;
+    h2w.finish().context("结束 H2 响应流失败")?;
+    Ok(())
 }
 
 /// H2 路径的响应回传公共尾部。

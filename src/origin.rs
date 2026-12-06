@@ -48,6 +48,38 @@ where
     )
 }
 
+/// 原始 origin 连接流（TCP 或 TLS 包裹后的整条流），HTTP/1.1 与 h2 两种传输共用。
+pub(crate) trait RawStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send> RawStream for T {}
+pub(crate) type RawOriginStream = Box<dyn RawStream + Unpin>;
+
+/// 建立到 TCP origin 的原始连接（带 connectTimeout / TCP keepalive / TLS 握手超时）。
+pub(crate) async fn connect_raw(host: &str, port: u16, tls: Option<&OriginTls>, settings: &OriginSettings) -> Result<RawOriginStream> {
+    let stream = match tokio::time::timeout(settings.connect_timeout, TcpStream::connect((host, port))).await {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => return Err(anyhow::Error::new(e).context(format!("连接 origin {host}:{port} 失败"))),
+        Err(_) => anyhow::bail!("连接 origin {host}:{port} 超时 ({}s)", settings.connect_timeout.as_secs()),
+    };
+    configure_socket(&stream, settings);
+    match tls {
+        None => Ok(Box::new(stream)),
+        Some(tls) => Ok(Box::new(tls_handshake(stream, host, tls, settings.tls_timeout).await?)),
+    }
+}
+
+/// 建立到 unix socket origin 的原始连接。
+pub(crate) async fn connect_unix_raw(path: &str, tls: Option<&OriginTls>, settings: &OriginSettings) -> Result<RawOriginStream> {
+    let stream = match tokio::time::timeout(settings.connect_timeout, tokio::net::UnixStream::connect(path)).await {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => return Err(anyhow::Error::new(e).context(format!("连接 unix socket {path} 失败"))),
+        Err(_) => anyhow::bail!("连接 unix socket {path} 超时 ({}s)", settings.connect_timeout.as_secs()),
+    };
+    match tls {
+        None => Ok(Box::new(stream)),
+        Some(tls) => Ok(Box::new(tls_handshake(stream, path, tls, settings.tls_timeout).await?)),
+    }
+}
+
 impl OriginConn {
     /// 连接到 origin（带 connectTimeout 与 TCP keepalive）。
     pub async fn connect(host: &str, port: u16, tls: Option<&OriginTls>, settings: &OriginSettings) -> Result<Self> {
@@ -112,7 +144,7 @@ async fn tls_handshake<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    let config = tls_config(tls)?;
+    let config = tls_config(tls, &["http/1.1"])?;
     let connector = TlsConnector::from(config);
     let name = tls.server_name.as_deref().unwrap_or(name_for_sni);
     let server_name = if let Ok(ip) = name.parse::<IpAddr>() {
@@ -128,11 +160,12 @@ where
 }
 
 /// TLS ClientConfig 按参数指纹缓存，避免每条连接重建证书池。
-fn tls_config(tls: &OriginTls) -> Result<std::sync::Arc<rustls::ClientConfig>> {
+/// alpn 决定协商协议：HTTP/1.1 传输用 ["http/1.1"]，h2 传输用 ["h2"]。
+pub(crate) fn tls_config(tls: &OriginTls, alpn: &[&str]) -> Result<std::sync::Arc<rustls::ClientConfig>> {
     static CACHE: OnceLock<Mutex<HashMap<String, std::sync::Arc<rustls::ClientConfig>>>> =
         OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let fingerprint = tls.fingerprint();
+    let fingerprint = format!("{}|{}", tls.fingerprint(), alpn.join(","));
     if let Some(config) = cache.lock().unwrap().get(&fingerprint) {
         return Ok(config.clone());
     }
@@ -162,9 +195,9 @@ fn tls_config(tls: &OriginTls) -> Result<std::sync::Arc<rustls::ClientConfig>> {
     } else {
         builder.with_root_certificates(roots)
     };
-    // 源站只支持 HTTP/1.1 手写请求；与官方 ForceAttemptHTTP2 的区别在此明确收敛。
+    // ALPN 由调用方按传输类型给出（HTTP/1.1: http/1.1；h2: h2）。
     let mut config = builder.with_no_client_auth();
-    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    config.alpn_protocols = alpn.iter().map(|p| p.as_bytes().to_vec()).collect();
     let config = std::sync::Arc::new(config);
     cache.lock().unwrap().insert(fingerprint, config.clone());
     debug!(no_verify = tls.no_verify, "已构建 origin TLS 配置");
@@ -297,6 +330,8 @@ impl OriginPool {
 /// origin 响应头：状态行 + 原始头列表（未过滤 hop-by-hop）。
 pub struct OriginHead {
     pub status: u16,
+    /// HTTP 版本主次号 ×10（HTTP/1.1=11，HTTP/1.0=10；h2 回源固定 11）。
+    pub version: u8,
     pub headers: Vec<(String, String)>,
 }
 
@@ -317,6 +352,18 @@ fn parse_head(head: &[u8]) -> Result<OriginHead> {
         .and_then(|line| line.split_whitespace().nth(1))
         .and_then(|s| s.parse().ok())
         .context("origin 返回了非法状态行")?;
+    let version = text
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().next())
+        .and_then(|proto| proto.strip_prefix("HTTP/"))
+        .map(|v| {
+            let mut parts = v.split('.');
+            let major: u8 = parts.next().unwrap_or("1").parse().unwrap_or(1);
+            let minor: u8 = parts.next().unwrap_or("1").parse().unwrap_or(1);
+            major * 10 + minor
+        })
+        .unwrap_or(11);
     let headers = text
         .lines()
         .skip(1)
@@ -324,7 +371,7 @@ fn parse_head(head: &[u8]) -> Result<OriginHead> {
         .filter_map(|line| line.split_once(':'))
         .map(|(name, value)| (name.trim().to_string(), value.trim().to_string()))
         .collect();
-    Ok(OriginHead { status, headers })
+    Ok(OriginHead { status, version, headers })
 }
 
 /// origin 响应体的分帧方式。
@@ -403,6 +450,16 @@ pub fn forward_headers(head: &OriginHead, framing: Framing) -> Vec<(String, Stri
 pub fn reusable(head: &OriginHead, framing: Framing) -> bool {
     if framing == Framing::Eof {
         // EOF 分帧读完即连接关闭，无从复用。
+        return false;
+    }
+    // HTTP/1.0 响应默认不发 keep-alive（服务器响应完即关闭连接），
+    // 除非显式带 Connection: keep-alive，否则不能回池，否则下次复用必撞死连接。
+    if head.version < 11
+        && !head.headers.iter().any(|(name, value)| {
+            name.eq_ignore_ascii_case("connection")
+                && value.to_ascii_lowercase().contains("keep-alive")
+        })
+    {
         return false;
     }
     !head.headers.iter().any(|(name, value)| {
