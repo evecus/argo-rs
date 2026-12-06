@@ -107,12 +107,46 @@ cargo build --release
 ./argo-rs --token '<官方 tunnel token>'
 ```
 
-只需要 token。**路由在 Cloudflare 控制台里配置**（Zero Trust → Networks → Tunnels → 你的隧道 → Public Hostname），
+token 模式只需要 token。**路由在 Cloudflare 控制台里配置**（Zero Trust → Networks → Tunnels → 你的隧道 → Public Hostname），
 改完 edge 会自动推送给本进程，无需本地配置文件，也没有本地配置网页。
+
+### 三种运行模式
+
+1. **token 模式**（上面）：路由在控制台配置，由 edge 下发。
+2. **本地配置文件模式**（官方 locally-managed tunnel，兼容官方 `config.yml` 与 `<TunnelID>.json`）：
+
+   ```bash
+   argo-rs --config ./config.yml                 # 或省略 --config，自动查找 ~/.cloudflared、/etc/cloudflared 等
+   argo-rs --config ./config.yml --credentials-file ./<TunnelID>.json
+   ```
+
+   ```yaml
+   tunnel: 00000000-0000-0000-0000-000000000001
+   credentials-file: /etc/cloudflared/00000000-0000-0000-0000-000000000001.json
+   protocol: auto            # 另支持 region / ha-connections / grace-period / metrics / loglevel / logfile
+   originRequest: { connectTimeout: 10s }
+   ingress:
+     - hostname: app.example.com
+       service: http://localhost:8080
+     - hostname: ssh.example.com
+       service: ssh://localhost:22
+     - service: http_status:404   # 最后一条必须是 catch-all
+   ```
+
+   校验规则同官方：最后一条必须是 catch-all，其余不得是；hostname 不含端口，`*` 只能在开头。
+   命令行参数优先于配置文件。配置里没有 `ingress` 时可用 `--url` 兜底；两者都没有则返回 503。
+   `tunnel` 只支持 UUID（不支持按名称查找）。本地 ingress 以版本 0 载入，若隧道实为控制台远程托管，edge 推送的配置会覆盖它。
+3. **Quick Tunnel**（无需账号）：`argo-rs --url http://localhost:8080`，向 `--quick-service`
+   （默认 `https://api.trycloudflare.com`）申请临时域名并打印；固定 1 条连接，无可用性保证，勿用于生产。
+   不支持官方的 `--allowed-mail` 受保护模式。
+
+选择规则：给了 token → token 模式；否则配置文件里有 `tunnel`/`credentials-file`（或给了 `--credentials-file`）→ 本地配置模式；否则有 `--url` → Quick Tunnel。
 
 | 参数 | 说明 |
 |---|---|
-| `--token` / `--token-file` | 官方 tunnel token，二选一 |
+| `--token` / `--token-file` | 官方 tunnel token，二选一（token 模式） |
+| `--config` / `--credentials-file` | 本地配置文件模式：官方 config.yml 与凭据 JSON |
+| `--url` / `--quick-service` | Quick Tunnel 回源地址 / 申请服务地址 |
 | `--ha-connections <1-8>` | 到 edge 的并行连接数，默认 4（与官方一致） |
 | `--protocol <auto\|quic\|http2>` | 默认 `auto`：QUIC 优先，注册前连续失败 2 次后全部连接回退 HTTP/2 |
 | `--region` | 指定 edge 区域（默认查全局 SRV） |
@@ -137,6 +171,7 @@ cargo build --release
 
 | 文件 | 职责 |
 |---|---|
+| `src/local.rs` | 本地 config.yml / 凭据文件解析与 ingress 校验、Quick Tunnel 申请（含极简 HTTPS 客户端） |
 | `src/token.rs` | token base64+JSON 解码（字段 `a`/`s`/`t`/`e`） |
 | `src/discovery.rs` | SRV `_v2-origintunneld._tcp.argotunnel.com` + A/AAAA 发现 edge |
 | `src/tls.rs` | rustls 客户端配置：系统根 + 内置 Cloudflare Origin CA 根（QUIC 带 ALPN `argotunnel`，H2 不带） |

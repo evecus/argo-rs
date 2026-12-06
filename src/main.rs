@@ -12,6 +12,7 @@ mod quic_metadata_protocol_capnp {
 mod config;
 mod discovery;
 mod h2;
+mod local;
 mod h2io;
 mod metrics;
 mod origin;
@@ -38,6 +39,13 @@ use tracing::Instrument;
 use token::TunnelToken;
 use tracing::{info, warn};
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Mode {
+    Token,
+    Local,
+    Quick,
+}
+
 #[derive(Parser, Debug)]
 #[command(name = "argo-rs", version, about = "精简版 Cloudflare Tunnel 客户端")]
 struct Args {
@@ -47,6 +55,19 @@ struct Args {
     /// 从文件读取 token
     #[arg(long)]
     token_file: Option<PathBuf>,
+    /// 本地配置文件（官方 config.yml 格式）；省略时在 ~/.cloudflared、/etc/cloudflared 等默认目录查找
+    #[arg(long)]
+    config: Option<PathBuf>,
+    /// 凭据文件（官方 <TunnelID>.json），本地配置文件模式使用；省略时按 config.yml 推断
+    #[arg(long)]
+    credentials_file: Option<PathBuf>,
+    /// 单条回源地址（如 http://localhost:8080）。无 token 且无配置文件隧道时启动 Quick Tunnel；
+    /// 本地配置文件模式下，仅当配置里没有 ingress 时作为兜底回源
+    #[arg(long)]
+    url: Option<String>,
+    /// Quick Tunnel 申请服务地址（官方 --quick-service）
+    #[arg(long, default_value = local::DEFAULT_QUICK_SERVICE)]
+    quick_service: String,
     /// 指定 edge region，例如 us
     #[arg(long)]
     region: Option<String>,
@@ -54,20 +75,20 @@ struct Args {
     #[arg(long)]
     edge: Option<String>,
     /// 边缘传输协议：auto（QUIC 优先，失败按连接回退 HTTP/2，冷却期后重试 QUIC，默认）、quic、http2
-    #[arg(long, default_value = "auto", value_parser = ["auto", "quic", "http2"])]
-    protocol: String,
+    #[arg(long, value_parser = ["auto", "quic", "http2"])]
+    protocol: Option<String>,
     /// 到 edge 的并行隧道连接数（官方默认 4）
-    #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u8).range(1..=8))]
-    ha_connections: u8,
+    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=8))]
+    ha_connections: Option<u8>,
     /// metrics/健康检查端点监听地址（官方 --metrics 默认 localhost:20241）
-    #[arg(long, default_value = "127.0.0.1:20241")]
-    metrics: String,
+    #[arg(long)]
+    metrics: Option<String>,
     /// 优雅退出宽限期：注销后等在途请求跑完的时间（官方 --grace-period 默认 30s）
-    #[arg(long, default_value = "30s")]
-    grace_period: String,
+    #[arg(long)]
+    grace_period: Option<String>,
     /// 日志级别（trace/debug/info/warn/error，官方 --loglevel 默认 info）
-    #[arg(long, default_value = "info")]
-    loglevel: String,
+    #[arg(long)]
+    loglevel: Option<String>,
     /// 日志写入文件（官方 --logfile）
     #[arg(long)]
     logfile: Option<PathBuf>,
@@ -106,12 +127,54 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogFileWriter {
 async fn main() -> Result<()> {
     let args = Args::parse();
 
+    // ── 运行模式：token / 本地配置文件 / Quick Tunnel ──
+    // 先解析配置文件（此时日志还没初始化，出错直接返回），再按「命令行 > 配置文件 > 默认值」合并设置。
+    let token_given = args.token.is_some() || args.token_file.is_some();
+    let cfg: Option<local::LocalConfig> = if token_given {
+        None
+    } else {
+        match &args.config {
+            Some(p) => Some(local::LocalConfig::load(p)?),
+            None => local::find_default_config()
+                .map(|p| local::LocalConfig::load(&p))
+                .transpose()?,
+        }
+    };
+    let cfg_has_tunnel = cfg.as_ref().is_some_and(|c| c.tunnel.is_some() || c.credentials_file.is_some())
+        || args.credentials_file.is_some();
+    let mode = if token_given {
+        Mode::Token
+    } else if cfg_has_tunnel {
+        Mode::Local
+    } else if args.url.is_some() {
+        Mode::Quick
+    } else {
+        anyhow::bail!(
+            "请提供 --token / --token-file，或 --config（官方 config.yml + 凭据文件），或 --url 启动 Quick Tunnel"
+        );
+    };
+    let pick = |cli: &Option<String>, f: fn(&local::LocalConfig) -> Option<String>| -> Option<String> {
+        cli.clone().or_else(|| cfg.as_ref().and_then(f))
+    };
+    let loglevel = pick(&args.loglevel, |c| c.loglevel.clone()).unwrap_or_else(|| "info".into());
+    let logfile = args.logfile.clone().or_else(|| cfg.as_ref().and_then(|c| c.logfile.clone()));
+    let protocol_str = pick(&args.protocol, |c| c.protocol.clone()).unwrap_or_else(|| "auto".into());
+    let region = pick(&args.region, |c| c.region.clone());
+    let metrics_addr = pick(&args.metrics, |c| c.metrics.clone()).unwrap_or_else(|| "127.0.0.1:20241".into());
+    let grace_str = pick(&args.grace_period, |c| c.grace_period.clone()).unwrap_or_else(|| "30s".into());
+    // Quick Tunnel 只用 1 条连接（官方：不应用于生产）。
+    let ha_connections = if mode == Mode::Quick {
+        1
+    } else {
+        args.ha_connections.or(cfg.as_ref().and_then(|c| c.ha_connections)).unwrap_or(4)
+    };
+
     // 日志：级别用 --loglevel（或 RUST_LOG），--logfile 重定向到文件。
-    let filter = tracing_subscriber::EnvFilter::try_new(&args.loglevel)
+    let filter = tracing_subscriber::EnvFilter::try_new(&loglevel)
         .or_else(|_| tracing_subscriber::EnvFilter::try_from_default_env())
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
     let builder = tracing_subscriber::fmt().with_env_filter(filter);
-    match &args.logfile {
+    match &logfile {
         Some(path) => {
             let file = std::fs::OpenOptions::new()
                 .create(true)
@@ -127,22 +190,56 @@ async fn main() -> Result<()> {
         info!("--no-autoupdate：argo-rs 本身不自动更新，参数仅作兼容");
     }
 
-    let token_str = match (&args.token, &args.token_file) {
-        (Some(t), _) => t.clone(),
-        (None, Some(path)) => std::fs::read_to_string(path)
-            .with_context(|| format!("读取 token 文件失败: {}", path.display()))?,
-        _ => anyhow::bail!("请提供 --token 或 --token-file"),
+    let mut startup_ingress: Option<serde_json::Value> = None;
+    let tunnel_token = match mode {
+        Mode::Token => {
+            if args.config.is_some() {
+                warn!("已提供 token，--config 被忽略（路由由控制台下发）");
+            }
+            let token_str = match (&args.token, &args.token_file) {
+                (Some(t), _) => t.clone(),
+                (None, Some(path)) => std::fs::read_to_string(path)
+                    .with_context(|| format!("读取 token 文件失败: {}", path.display()))?,
+                _ => unreachable!("token 模式必有 token"),
+            };
+            let t = TunnelToken::parse(&token_str)?;
+            info!(tunnel_id = %t.tunnel_id, account_tag = %t.account_tag, "token 解析成功");
+            t
+        }
+        Mode::Local => {
+            let c = cfg.as_ref().expect("本地模式必有配置");
+            if let Some(p) = args.config.as_ref().or(Some(&c.path)).filter(|p| !p.as_os_str().is_empty()) {
+                info!(config = %p.display(), "使用本地配置文件");
+            }
+            let cred_path = c.find_credentials(args.credentials_file.as_deref())?;
+            let t = local::load_credentials(&cred_path)?;
+            if let Some(id) = &c.tunnel {
+                if id.parse::<uuid::Uuid>().ok() != Some(t.tunnel_id) {
+                    anyhow::bail!("配置文件 tunnel ({id}) 与凭据文件里的 TunnelID ({}) 不一致", t.tunnel_id);
+                }
+            }
+            info!(tunnel_id = %t.tunnel_id, credentials = %cred_path.display(), "凭据读取成功（本地配置模式）");
+            startup_ingress = c.ingress_json.clone().or_else(|| args.url.as_deref().map(local::single_origin_ingress));
+            if startup_ingress.is_none() {
+                warn!("配置里没有 ingress 且未指定 --url：未收到 edge 配置前，所有请求返回 503");
+            }
+            t
+        }
+        Mode::Quick => {
+            let url = args.url.as_deref().expect("quick 模式必有 --url");
+            info!("{}", local::DISCLAIMER);
+            info!(service = %args.quick_service, "正在 trycloudflare.com 申请 Quick Tunnel…");
+            let q = local::provision_quick_tunnel(&args.quick_service).await?;
+            info!("Quick Tunnel 已创建（可能需要几秒才能访问）: {}", q.url());
+            info!(origin = %url, "回源地址");
+            startup_ingress = Some(local::single_origin_ingress(url));
+            q.token
+        }
     };
-    let tunnel_token = TunnelToken::parse(&token_str)?;
     let secret = tunnel_token.secret()?;
-    info!(
-        tunnel_id = %tunnel_token.tunnel_id,
-        account_tag = %tunnel_token.account_tag,
-        "token 解析成功"
-    );
 
     // 优雅退出宽限期（官方 --grace-period，默认 30s）。
-    let grace = config::parse_go_duration(&args.grace_period)
+    let grace = config::parse_go_duration(&grace_str)
         .unwrap_or_else(|e| {
             warn!(error = %e, "非法的 --grace-period，使用默认 30s");
             std::time::Duration::from_secs(30)
@@ -151,6 +248,13 @@ async fn main() -> Result<()> {
 
     // 路由由 Cloudflare 控制台管理：edge 注册成功后会推送 ingress 配置。
     let store = Arc::new(ConfigStore::new());
+    if let Some(ing) = &startup_ingress {
+        // 本地配置 / --url：版本 0 先于任何 edge 推送（官方远程版本从 1 起，远程托管隧道仍以远程为准）。
+        let (_, err) = store.update(0, &serde_json::to_vec(ing)?);
+        if let Some(e) = err {
+            anyhow::bail!("ingress 配置无效: {e}");
+        }
+    }
 
     let regions: Vec<Vec<SocketAddr>> = match &args.edge {
         Some(edge) => vec![discovery::resolve_override(edge).await?],
@@ -158,11 +262,11 @@ async fn main() -> Result<()> {
             if let Some(endpoint) = &tunnel_token.endpoint {
                 info!(%endpoint, "token 中携带 endpoint，仍使用 SRV 发现结果");
             }
-            discovery::discover_edges(args.region.as_deref()).await?
+            discovery::discover_edges(region.as_deref()).await?
         }
     };
 
-    let protocol = match args.protocol.as_str() {
+    let protocol = match protocol_str.as_str() {
         "quic" => supervisor::Protocol::Quic,
         "http2" => supervisor::Protocol::Http2,
         _ => supervisor::Protocol::Auto,
@@ -170,9 +274,9 @@ async fn main() -> Result<()> {
     let registered_conns: metrics::RegisteredConns = Arc::new(AtomicUsize::new(0));
     let pool = discovery::EdgePool::new(regions);
     // 官方：请求的 HA 连接数超过可用 edge 地址数时封顶。
-    let n = discovery::cap_ha(args.ha_connections as usize, pool.total());
-    if n < args.ha_connections as usize {
-        info!(requested = args.ha_connections, available = pool.total(), "请求的 HA 连接数超过可用 edge 地址数，已封顶");
+    let n = discovery::cap_ha(ha_connections as usize, pool.total());
+    if n < ha_connections as usize {
+        info!(requested = ha_connections, available = pool.total(), "请求的 HA 连接数超过可用 edge 地址数，已封顶");
     }
     let (startup_tx, mut startup_rx) = tokio::sync::watch::channel(supervisor::Startup::Pending);
     let shared = Arc::new(supervisor::Shared {
@@ -187,7 +291,6 @@ async fn main() -> Result<()> {
     });
 
     // metrics / 健康检查端点（官方 --metrics）：GET /metrics /ready /health。
-    let metrics_addr = args.metrics.clone();
     let metrics_registered = registered_conns.clone();
     tokio::spawn(async move {
         if let Err(e) = metrics::serve(&metrics_addr, metrics_registered).await {
