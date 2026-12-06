@@ -9,6 +9,17 @@ use capnp_rpc::{twoparty::VatNetwork, Disconnector, RpcSystem};
 
 use crate::tunnelrpc_capnp as schema;
 
+/// edge 明确拒绝且不允许重试的注册错误（should_retry=false）。
+#[derive(Debug)]
+pub struct FatalRegistration(pub String);
+
+impl std::fmt::Display for FatalRegistration {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for FatalRegistration {}
+
 #[derive(Debug, Clone)]
 pub struct ConnectionInfo {
     pub uuid: Vec<u8>,
@@ -106,11 +117,12 @@ impl Registration {
             schema::connection_response::result::WhichReader::Error(err) => {
                 let err = err?;
                 let cause = err.get_cause()?.to_string()?;
-                anyhow::bail!(
-                    "edge 拒绝注册: {} (should_retry={})",
-                    cause,
-                    err.get_should_retry()
-                );
+                let msg = format!("edge 拒绝注册: {} (should_retry={})", cause, err.get_should_retry());
+                if !err.get_should_retry() {
+                    // 官方语义：should_retry=false 属不可恢复错误（如 token 无效），重试无意义。
+                    return Err(anyhow::Error::new(FatalRegistration(msg)));
+                }
+                anyhow::bail!(msg);
             }
             schema::connection_response::result::WhichReader::ConnectionDetails(details) => {
                 let details = details?;

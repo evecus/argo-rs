@@ -140,6 +140,7 @@ pub async fn run(
 
     let mut registration: Option<Registration> = None;
     let mut edge_closed = false;
+    let mut reg_error: Option<anyhow::Error> = None;
 
     loop {
         tokio::select! {
@@ -174,6 +175,8 @@ pub async fn run(
                             }
                             Err(e) => {
                                 warn!(error = format!("{:#}", e), "HTTP/2 控制流注册失败");
+                                // 保留原始错误：致命注册错误需要原样上抛给 supervisor。
+                                reg_error = Some(e);
                                 edge_closed = true;
                                 break;
                             }
@@ -212,6 +215,9 @@ pub async fn run(
             warn!(error = format!("{:#}", e), "注销失败");
         }
         let _ = registration.shutdown().await;
+    }
+    if let Some(e) = reg_error {
+        return Err(e);
     }
     if edge_closed {
         anyhow::bail!("与 edge 的 HTTP/2 连接已断开");

@@ -13,6 +13,7 @@ use crate::token::TunnelToken;
 use crate::{h2, quic};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use tokio::sync::watch;
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
@@ -24,7 +25,18 @@ pub enum Protocol {
     Http2,
 }
 
+/// 首条（0 号）连接的启动结果：官方先等它注册成功，再起其余 HA 连接。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Startup {
+    Pending,
+    /// 0 号连接已注册；`quic` 为其实际使用的传输。
+    Ready { quic: bool },
+    /// 不可恢复错误（edge 拒绝且 should_retry=false），应整体退出。
+    Fatal(String),
+}
+
 pub struct Shared {
+    pub startup: watch::Sender<Startup>,
     pub pool: EdgePool,
     pub token: TunnelToken,
     pub secret: Vec<u8>,
@@ -40,7 +52,8 @@ pub struct Shared {
 const QUIC_FAILS_BEFORE_FALLBACK: u32 = 2;
 /// 回退冷却期：到期后重试 QUIC，不再永久降级。
 const QUIC_FALLBACK_COOLDOWN: Duration = Duration::from_secs(300);
-const STAGGER: Duration = Duration::from_secs(1);
+/// 其余 HA 连接的启动间隔（官方 registrationInterval）。
+pub const STAGGER: Duration = Duration::from_secs(1);
 const MAX_BACKOFF_SECS: u64 = 60;
 
 /// auto 模式下，QUIC 在注册前连续失败达到阈值才临时回退 H2。
@@ -49,18 +62,15 @@ fn should_fallback(use_quic: bool, protocol: Protocol, failures: u32) -> bool {
 }
 
 /// 必须在 LocalSet 内运行（capnp-rpc 依赖 spawn_local）。仅在 `shutdown` 后返回。
-pub async fn run_connection(idx: usize, shared: Arc<Shared>, shutdown: CancellationToken) {
-    if idx > 0 {
-        tokio::select! {
-            _ = tokio::time::sleep(STAGGER * idx as u32) => {}
-            _ = shutdown.cancelled() => return,
-        }
-    }
-
+///
+/// `initial_h2`：0 号连接已确认只能走 H2 时，其余连接直接从 H2 起步（官方沿用首条的协议），
+/// 冷却期后同样会重试 QUIC。
+pub async fn run_connection(idx: usize, shared: Arc<Shared>, shutdown: CancellationToken, initial_h2: bool) {
     let mut failures: u32 = 0;
     let mut attempt: usize = 0;
     // 本连接的 QUIC→H2 临时回退：冷却期后重试 QUIC（按连接单独回退，对齐官方）。
-    let mut prefer_h2_until: Option<Instant> = None;
+    let mut prefer_h2_until: Option<Instant> =
+        (initial_h2 && shared.protocol == Protocol::Auto).then(|| Instant::now() + QUIC_FALLBACK_COOLDOWN);
 
     while !shutdown.is_cancelled() {
         let edge = shared.pool.pick(idx, attempt);
@@ -84,8 +94,19 @@ pub async fn run_connection(idx: usize, shared: Arc<Shared>, shutdown: Cancellat
         let registered = Arc::new(AtomicBool::new(false));
         let registered_conns = shared.registered_conns.clone();
         let registered_flag = registered.clone();
+        let startup_shared = shared.clone();
         let on_registered = move || {
             registered_flag.store(true, Ordering::Relaxed);
+            if idx == 0 {
+                startup_shared.startup.send_if_modified(|s| {
+                    if *s == Startup::Pending {
+                        *s = Startup::Ready { quic: use_quic };
+                        true
+                    } else {
+                        false
+                    }
+                });
+            }
             registered_conns.fetch_add(1, Ordering::Relaxed);
         };
 
@@ -102,7 +123,24 @@ pub async fn run_connection(idx: usize, shared: Arc<Shared>, shutdown: Cancellat
         }
         match result {
             Ok(()) => break, // 只有收到退出信号才会 Ok
-            Err(e) => warn!(error = format!("{:#}", e), %edge, "连接中断，准备重连"),
+            Err(e) => {
+                // 启动阶段 0 号连接被 edge 明确拒绝且不可重试：不再重连，通知 main 退出。
+                if idx == 0 && e.downcast_ref::<crate::rpc::FatalRegistration>().is_some() {
+                    let msg = format!("{:#}", e);
+                    let was_pending = shared.startup.send_if_modified(|s| {
+                        if *s == Startup::Pending {
+                            *s = Startup::Fatal(msg.clone());
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if was_pending {
+                        break;
+                    }
+                }
+                warn!(error = format!("{:#}", e), %edge, "连接中断，准备重连")
+            }
         }
         if shutdown.is_cancelled() {
             break;

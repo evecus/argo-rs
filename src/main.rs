@@ -168,8 +168,16 @@ async fn main() -> Result<()> {
         _ => supervisor::Protocol::Auto,
     };
     let registered_conns: metrics::RegisteredConns = Arc::new(AtomicUsize::new(0));
+    let pool = discovery::EdgePool::new(regions);
+    // 官方：请求的 HA 连接数超过可用 edge 地址数时封顶。
+    let n = discovery::cap_ha(args.ha_connections as usize, pool.total());
+    if n < args.ha_connections as usize {
+        info!(requested = args.ha_connections, available = pool.total(), "请求的 HA 连接数超过可用 edge 地址数，已封顶");
+    }
+    let (startup_tx, mut startup_rx) = tokio::sync::watch::channel(supervisor::Startup::Pending);
     let shared = Arc::new(supervisor::Shared {
-        pool: discovery::EdgePool::new(regions),
+        startup: startup_tx,
+        pool,
         token: tunnel_token,
         secret,
         config: store,
@@ -177,7 +185,6 @@ async fn main() -> Result<()> {
         registered_conns: registered_conns.clone(),
         grace,
     });
-    let n = args.ha_connections as usize;
 
     // metrics / 健康检查端点（官方 --metrics）：GET /metrics /ready /health。
     let metrics_addr = args.metrics.clone();
@@ -192,17 +199,42 @@ async fn main() -> Result<()> {
     local
         .run_until(async move {
             let shutdown = CancellationToken::new();
-            let handles: Vec<_> = (0..n)
-                .map(|idx| {
-                    tokio::task::spawn_local(
-                        supervisor::run_connection(idx, shared.clone(), shutdown.clone())
-                            .instrument(tracing::info_span!("conn", idx)),
-                    )
-                })
-                .collect();
-            info!(connections = n, "已启动隧道连接");
+            // 官方流程：先只起 0 号连接，等它注册成功再按间隔起其余 HA 连接，
+            // 并沿用 0 号实际成功的协议；0 号被 edge 明确拒绝（不可重试）则直接退出。
+            let mut handles = vec![tokio::task::spawn_local(
+                supervisor::run_connection(0, shared.clone(), shutdown.clone(), false)
+                    .instrument(tracing::info_span!("conn", idx = 0)),
+            )];
+            // 退出信号可能在启动阶段就到达：记下来，避免后面再等一次信号。
+            let mut signaled = false;
+            let ready = tokio::select! {
+                r = startup_rx.wait_for(|s| *s != supervisor::Startup::Pending) => r.ok().map(|s| s.clone()),
+                _ = wait_for_signal() => { signaled = true; None }
+            };
+            match ready {
+                Some(supervisor::Startup::Ready { quic }) => {
+                    for idx in 1..n {
+                        tokio::select! {
+                            _ = tokio::time::sleep(supervisor::STAGGER) => {}
+                            _ = wait_for_signal() => { signaled = true; break; }
+                        }
+                        handles.push(tokio::task::spawn_local(
+                            supervisor::run_connection(idx, shared.clone(), shutdown.clone(), !quic)
+                                .instrument(tracing::info_span!("conn", idx)),
+                        ));
+                    }
+                    info!(connections = handles.len(), "已启动隧道连接");
+                }
+                Some(supervisor::Startup::Fatal(msg)) => {
+                    shutdown.cancel();
+                    anyhow::bail!("首条隧道连接注册被拒绝，不再重试: {msg}");
+                }
+                _ => {} // 启动阶段收到退出信号，直接走注销流程。
+            }
 
-            wait_for_signal().await;
+            if !signaled {
+                wait_for_signal().await;
+            }
             info!("收到退出信号，正在注销全部连接");
             shutdown.cancel();
             // 每条连接注销后会等在途请求清零（最多 grace），这里留出注销 RPC 的额外余量。

@@ -79,6 +79,11 @@ impl EdgePool {
         Self { regions, used: Mutex::new(HashMap::new()) }
     }
 
+    /// 可用 edge 地址总数（各 region 之和）。
+    pub fn total(&self) -> usize {
+        self.regions.iter().map(|r| r.len()).sum()
+    }
+
     /// 为第 `conn` 条连接挑地址：按 conn 轮流落到各 region；
     /// 同 region 内优先避开其它连接正在使用的 IP；`attempt` 递增使重试换地址。
     pub fn pick(&self, conn: usize, attempt: usize) -> SocketAddr {
@@ -109,4 +114,28 @@ pub async fn resolve_override(edge: &str) -> Result<Vec<SocketAddr>> {
         .collect();
     anyhow::ensure!(!addrs.is_empty(), "--edge 没有解析出任何地址");
     Ok(addrs)
+}
+
+/// 官方语义：请求的 HA 连接数不能超过可用 edge 地址数，超出时封顶。
+pub fn cap_ha(requested: usize, available: usize) -> usize {
+    requested.min(available).max(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ha_capped_by_available_addrs() {
+        assert_eq!(cap_ha(4, 2), 2);
+        assert_eq!(cap_ha(4, 40), 4);
+        assert_eq!(cap_ha(8, 1), 1);
+    }
+
+    #[test]
+    fn pool_total_sums_regions() {
+        let a = |p: u16| SocketAddr::from(([1, 1, 1, 1], p));
+        let pool = EdgePool::new(vec![vec![a(1), a(2)], vec![a(3)]]);
+        assert_eq!(pool.total(), 3);
+    }
 }
