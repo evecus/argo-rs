@@ -416,8 +416,6 @@ where
             .uri(uri.clone())
             .header("content-type", "application/json")
             .header("user-agent", user_agent())
-            .header("accept", "application/json")
-            .header("content-length", "0")
             .body(())?;
         let (resp, _) = send.send_request(req, true).context("发送 HTTP/2 请求失败")?;
         let resp = resp.await.context("等待 HTTP/2 响应失败")?;
