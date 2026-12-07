@@ -313,7 +313,17 @@ fn decode_quick_response(status: u16, body: &[u8]) -> Result<QuickTunnel> {
                 bail!("quick tunnel provisioning failed with status {status}: {}", format_errors(&d.errors));
             }
         }
-        bail!("quick tunnel provisioning failed with status {status}");
+        let snippet: String = String::from_utf8_lossy(body).trim().chars().take(200).collect();
+        let hint = if status == 429 {
+            "（被限流：Quick Tunnel 按出口 IP 限制申请频率，共用出口/VPN/机房 IP 或短时间多次申请都容易触发。\
+             请等几分钟重试、换一个出口 IP，或改用 token / 本地配置文件模式）"
+        } else {
+            ""
+        };
+        if snippet.is_empty() {
+            bail!("quick tunnel provisioning failed with status {status}{hint}");
+        }
+        bail!("quick tunnel provisioning failed with status {status}{hint}: {snippet}");
     }
     let data = data.context("无法解析 Quick Tunnel 响应")?;
     if !data.errors.is_empty() {
@@ -513,6 +523,9 @@ ingress:
         let e = decode_quick_response(429, err).unwrap_err().to_string();
         assert!(e.contains("429") && e.contains("rate limited"), "{e}");
         assert!(decode_quick_response(200, br#"{"success":false}"#).is_err());
+        // 非 JSON 的 429（如 WAF 页面）：带提示和响应片段。
+        let e = decode_quick_response(429, b"error code: 1015").unwrap_err().to_string();
+        assert!(e.contains("限流") && e.contains("1015"), "{e}");
     }
 
     #[test]
