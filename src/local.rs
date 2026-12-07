@@ -349,7 +349,8 @@ fn decode_quick_response(status: u16, body: &[u8]) -> Result<QuickTunnel> {
     })
 }
 
-/// 极简 HTTP/1.1 POST（空 JSON 请求体）：只支持 http / https，响应读到 EOF，上限 1MiB。
+/// 极简 POST（空 JSON 请求体）：https 优先协商 HTTP/2（与官方 Go 客户端、curl 一致），
+/// 对端不支持再退回 HTTP/1.1；http 地址走 HTTP/1.1。响应上限 1MiB。
 async fn http_post(url: &str) -> Result<(u16, Vec<u8>)> {
     let uri: http::Uri = url.parse().with_context(|| format!("非法的 URL: {url}"))?;
     let tls = match uri.scheme_str() {
@@ -359,34 +360,83 @@ async fn http_post(url: &str) -> Result<(u16, Vec<u8>)> {
     };
     let host = uri.host().context("URL 缺少主机名")?.to_string();
     let port = uri.port_u16().unwrap_or(if tls { 443 } else { 80 });
-    let path = uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
-    let req = format!(
-        "POST {path} HTTP/1.1\r\nHost: {authority}\r\nContent-Type: application/json\r\nUser-Agent: argo-rs/{ver}\r\nAccept: application/json\r\nAccept-Encoding: identity\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-        authority = uri.authority().map(|a| a.as_str()).unwrap_or(&host),
-        ver = env!("CARGO_PKG_VERSION"),
-    );
     let tcp = tokio::net::TcpStream::connect((host.as_str(), port))
         .await
         .with_context(|| format!("连接 {host}:{port} 失败"))?;
-    let mut raw = Vec::new();
-    if tls {
-        let cfg = crate::tls::build_client_config(vec![b"http/1.1".to_vec()])?;
-        let name = rustls::pki_types::ServerName::try_from(host.clone())
-            .with_context(|| format!("非法的 TLS 主机名: {host}"))?;
-        let mut s = tokio_rustls::TlsConnector::from(cfg).connect(name, tcp).await.context("TLS 握手失败")?;
-        s.write_all(req.as_bytes()).await?;
-        s.flush().await?;
-        (&mut s).take(MAX_RESPONSE as u64 + 1).read_to_end(&mut raw).await.ok();
-    } else {
-        let mut s = tcp;
-        s.write_all(req.as_bytes()).await?;
-        s.flush().await?;
-        (&mut s).take(MAX_RESPONSE as u64 + 1).read_to_end(&mut raw).await.ok();
+    if !tls {
+        return http1_post(tcp, &uri).await;
     }
+    let cfg = crate::tls::build_client_config(vec![b"h2".to_vec(), b"http/1.1".to_vec()])?;
+    let name = rustls::pki_types::ServerName::try_from(host.clone())
+        .with_context(|| format!("非法的 TLS 主机名: {host}"))?;
+    let s = tokio_rustls::TlsConnector::from(cfg).connect(name, tcp).await.context("TLS 握手失败")?;
+    if s.get_ref().1.alpn_protocol() == Some(b"h2".as_slice()) {
+        h2_post(s, &uri).await
+    } else {
+        http1_post(s, &uri).await
+    }
+}
+
+fn user_agent() -> String {
+    format!("argo-rs/{}", env!("CARGO_PKG_VERSION"))
+}
+
+async fn http1_post<S>(mut s: S, uri: &http::Uri) -> Result<(u16, Vec<u8>)>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let path = uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {authority}\r\nContent-Type: application/json\r\nUser-Agent: {ua}\r\nAccept: application/json\r\nAccept-Encoding: identity\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        authority = uri.authority().map(|a| a.as_str()).unwrap_or(""),
+        ua = user_agent(),
+    );
+    s.write_all(req.as_bytes()).await?;
+    s.flush().await?;
+    let mut raw = Vec::new();
+    (&mut s).take(MAX_RESPONSE as u64 + 1).read_to_end(&mut raw).await.ok();
     if raw.len() > MAX_RESPONSE {
         bail!("quick tunnel provisioning response exceeds maximum size");
     }
     split_response(&raw)
+}
+
+async fn h2_post<S>(io: S, uri: &http::Uri) -> Result<(u16, Vec<u8>)>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let (send, conn) = ::h2::client::handshake(io).await.context("HTTP/2 握手失败")?;
+    let driver = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let result = async {
+        let mut send = send.ready().await.context("HTTP/2 连接不可用")?;
+        let req = http::Request::builder()
+            .method("POST")
+            .uri(uri.clone())
+            .header("content-type", "application/json")
+            .header("user-agent", user_agent())
+            .header("accept", "application/json")
+            .header("content-length", "0")
+            .body(())?;
+        let (resp, _) = send.send_request(req, true).context("发送 HTTP/2 请求失败")?;
+        let resp = resp.await.context("等待 HTTP/2 响应失败")?;
+        let status = resp.status().as_u16();
+        let mut body = resp.into_body();
+        let mut out = Vec::new();
+        while let Some(chunk) = body.data().await {
+            let chunk = chunk.context("读取 HTTP/2 响应体失败")?;
+            body.flow_control().release_capacity(chunk.len()).ok();
+            out.extend_from_slice(&chunk);
+            if out.len() > MAX_RESPONSE {
+                bail!("quick tunnel provisioning response exceeds maximum size");
+            }
+        }
+        Ok((status, out))
+    }
+    .await;
+    driver.abort();
+    result
 }
 
 /// 拆出状态码与（已解 chunked 的）响应体。
@@ -557,5 +607,29 @@ ingress:
         let q = provision_quick_tunnel(&format!("http://127.0.0.1:{port}")).await.unwrap();
         assert_eq!(q.hostname, "bar.trycloudflare.com");
         assert_eq!(q.token.tunnel_id.to_string(), "00000000-0000-0000-0000-000000000002");
+    }
+
+    /// HTTP/2 路径：内存管道上跑一个 h2 server，校验方法、路径、头与响应解析。
+    #[tokio::test]
+    async fn h2_post_roundtrip() {
+        let (c, srv) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            let mut conn = ::h2::server::handshake(srv).await.unwrap();
+            let (req, mut respond) = conn.accept().await.unwrap().unwrap();
+            assert_eq!(req.method(), "POST");
+            assert_eq!(req.uri().path(), "/tunnel");
+            assert_eq!(req.headers()["content-type"], "application/json");
+            assert!(req.headers()["user-agent"].to_str().unwrap().starts_with("argo-rs/"));
+            let resp = http::Response::builder().status(429).body(()).unwrap();
+            let mut s = respond.send_response(resp, false).unwrap();
+            s.send_data(bytes::Bytes::from_static(b"{\"errors\":[{\"code\":1015,\"message\":\"slow\"}]}"), true).unwrap();
+            // 保持连接直到客户端结束。
+            while conn.accept().await.is_some() {}
+        });
+        let uri: http::Uri = "https://example.test/tunnel".parse().unwrap();
+        let (status, body) = h2_post(c, &uri).await.unwrap();
+        assert_eq!(status, 429);
+        let e = decode_quick_response(status, &body).unwrap_err().to_string();
+        assert!(e.contains("429") && e.contains("slow"), "{e}");
     }
 }
