@@ -360,9 +360,9 @@ async fn http_post(url: &str) -> Result<(u16, Vec<u8>)> {
     };
     let host = uri.host().context("URL 缺少主机名")?.to_string();
     let port = uri.port_u16().unwrap_or(if tls { 443 } else { 80 });
-    let tcp = tokio::net::TcpStream::connect((host.as_str(), port))
-        .await
-        .with_context(|| format!("连接 {host}:{port} 失败"))?;
+    // 经出站代理建立连接（读取 HTTPS_PROXY/HTTP_PROXY/ALL_PROXY/NO_PROXY），
+    // 与官方 cloudflared 的 Go http.Client 行为一致；无代理时退化为直连。
+    let tcp = crate::netproxy::connect(&host, port, tls).await?;
     if !tls {
         return http1_post(tcp, &uri).await;
     }

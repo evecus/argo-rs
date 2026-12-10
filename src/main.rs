@@ -15,6 +15,7 @@ mod h2;
 mod local;
 mod h2io;
 mod metrics;
+mod netproxy;
 mod origin;
 mod origin_h2;
 mod proxy;
