@@ -18,6 +18,9 @@ jobs:
   build:
     name: Build ${{ matrix.name }}
     runs-on: ${{ matrix.run }}
+    defaults:
+      run:
+        shell: bash
     strategy:
       fail-fast: false
       matrix:
@@ -28,10 +31,17 @@ jobs:
           - target: aarch64-unknown-linux-musl
             name: linux-arm64
             run: ubuntu-24.04-arm
+          - target: x86_64-pc-windows-msvc
+            name: windows-x86_64
+            run: windows-latest
+            ext: .exe
+          - target: aarch64-apple-darwin
+            name: macos-arm64
+            run: macos-latest
 
     steps:
       - uses: actions/checkout@v4
-      
+
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -46,13 +56,28 @@ jobs:
           VERSION: ${{ github.event.inputs.version }}
         run: |
           V="${VERSION#v}"
-          sed -i '/^\[package\]/,/^\[/{/^\[package\]/!{s/^version[[:space:]]*=.*/version = "'"${V}"'"/}}' Cargo.toml
-      
+          # -i.bak 同时兼容 GNU sed 与 macOS BSD sed
+          sed -i.bak '/^\[package\]/,/^\[/{/^\[package\]/!{s/^version[[:space:]]*=.*/version = "'"${V}"'"/}}' Cargo.toml
+          rm -f Cargo.toml.bak
+
       - name: Update Cargo.lock
         run: cargo update
 
-      - name: Install musl tools
+      - name: Install build deps (Linux)
+        if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y musl-tools capnproto
+
+      - name: Install build deps (macOS)
+        if: runner.os == 'macOS'
+        run: brew install capnp
+
+      - name: Install build deps (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          choco install capnproto -y --no-progress
+          echo "C:\ProgramData\chocolatey\lib\capnproto\tools\capnproto-tools-win32" >> "$GITHUB_PATH"
+          # 兜底：chocolatey 的 shim 目录
+          echo "C:\ProgramData\chocolatey\bin" >> "$GITHUB_PATH"
 
       - name: Build (${{ matrix.target }}, release)
         run: cargo build --release --target ${{ matrix.target }} --locked
@@ -60,8 +85,74 @@ jobs:
       - name: Rename artifact
         run: |
           mkdir dist
-          cp target/${{ matrix.target }}/release/${BIN_NAME} \
-             dist/${BIN_NAME}-${{ matrix.name }}
+          cp target/${{ matrix.target }}/release/${BIN_NAME}${{ matrix.ext }} \
+             dist/${BIN_NAME}-${{ matrix.name }}${{ matrix.ext }}
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: ${{ env.RELEASE_NAME }} ${{ github.event.inputs.version }}
+          tag_name: ${{ github.event.inputs.version }}
+          files: dist/*
+
+  build-android:
+    name: Build android-arm64
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Setup Android NDK
+        uses: nttld/setup-ndk@v1
+        id: ndk
+        with:
+          ndk-version: r27c
+          add-to-path: true
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android-arm64
+
+      - name: Inject version
+        env:
+          VERSION: ${{ github.event.inputs.version }}
+        run: |
+          V="${VERSION#v}"
+          sed -i '/^\[package\]/,/^\[/{/^\[package\]/!{s/^version[[:space:]]*=.*/version = "'"${V}"'"/}}' Cargo.toml
+
+      - name: Update Cargo.lock
+        run: cargo update
+
+      - name: Install build deps
+        run: sudo apt-get update && sudo apt-get install -y capnproto pkg-config
+
+      - name: Install cargo-ndk
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+
+      - name: Workaround NDK r23+ missing libgcc
+        shell: bash
+        run: |
+          NDK_HOME="${{ steps.ndk.outputs.ndk-path }}"
+          find "${NDK_HOME}" -name "libunwind.a" -print | while read -r f; do
+            dir=$(dirname "$f")
+            echo "INPUT(-lunwind)" > "${dir}/libgcc.a"
+          done
+
+      - name: Build (aarch64-android, release)
+        run: cargo ndk --target aarch64-linux-android --platform 26 build --release --locked
+        env:
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+
+      - name: Rename artifact
+        run: |
+          mkdir dist
+          cp target/aarch64-linux-android/release/${BIN_NAME} dist/${BIN_NAME}-android-arm64
 
       - name: Create Release
         uses: softprops/action-gh-release@v2
