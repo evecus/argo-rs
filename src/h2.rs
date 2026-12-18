@@ -150,7 +150,7 @@ pub async fn run(
                 let (request, respond) = match incoming {
                     Some(pair) => pair,
                     None => {
-                        warn!("edge 关闭了 HTTP/2 连接");
+                        info!("edge 关闭了 HTTP/2 连接");
                         edge_closed = true;
                         break;
                     }
@@ -514,7 +514,7 @@ async fn serve_http(
     let mut conn = match request_origin(&req, req_head.as_bytes()).await {
         Ok(c) => c,
         Err(e) => {
-            warn!(error = format!("{e:#}"), "origin 请求失败，返回 502");
+            debug!(error = format!("{e:#}"), "origin 请求失败，返回 502");
             metrics::track_error();
             let send_stream =
                 write_h2_response(respond, 502, &[], b"origin request failed", false).await?;
@@ -529,7 +529,7 @@ async fn serve_http(
             Ok(h) if h.status >= 200 => return respond_with(conn, h, &req, respond).await,
             Ok(_) => {}
             Err(e) => {
-                warn!(error = format!("{e:#}"), "等待 origin 响应（100 Continue）失败，返回 502");
+                debug!(error = format!("{e:#}"), "等待 origin 响应（100 Continue）失败，返回 502");
                 metrics::track_error();
                 let send_stream =
                     write_h2_response(respond, 502, &[], b"origin request failed", false).await?;
@@ -549,7 +549,7 @@ async fn serve_http(
         }
     };
     if let Err(e) = sent {
-        warn!(error = format!("{e:#}"), "转发请求体失败，返回 502");
+        debug!(error = format!("{e:#}"), "转发请求体失败，返回 502");
         metrics::track_error();
         let send_stream =
             write_h2_response(respond, 502, &[], b"origin request failed", false).await?;
@@ -560,7 +560,7 @@ async fn serve_http(
     let head = match origin::read_head(&mut conn).await {
         Ok(h) => h,
         Err(e) => {
-            warn!(error = format!("{e:#}"), "origin 请求失败，返回 502");
+            debug!(error = format!("{e:#}"), "origin 请求失败，返回 502");
             metrics::track_error();
             let send_stream =
                 write_h2_response(respond, 502, &[], b"origin request failed", false).await?;
@@ -594,7 +594,7 @@ async fn serve_http_h2_origin(
         match proxy_buffer_edge_body(&mut edge).await {
             Ok(b) => Some(b),
             Err(e) => {
-                warn!(error = format!("{e:#}"), "缓冲请求体失败，返回 502");
+                debug!(error = format!("{e:#}"), "缓冲请求体失败，返回 502");
                 metrics::track_error();
                 let send_stream = write_h2_response(respond, 502, &[], b"origin request failed", false).await?;
                 drop(send_stream);
@@ -620,7 +620,7 @@ async fn serve_http_h2_origin(
         {
             Ok(x) => x,
             Err(e) => {
-                warn!(error = format!("{e:#}"), "origin h2 请求失败，返回 502");
+                debug!(error = format!("{e:#}"), "origin h2 请求失败，返回 502");
                 metrics::track_error();
                 let send_stream = write_h2_response(respond, 502, &[], b"origin request failed", false).await?;
                 drop(send_stream);
@@ -641,14 +641,14 @@ async fn serve_http_h2_origin(
         }
     };
     if let Err(e) = sent {
-        warn!(error = format!("{e:#}"), "转发请求体失败，返回 502");
+        debug!(error = format!("{e:#}"), "转发请求体失败，返回 502");
         metrics::track_error();
         let send_stream = write_h2_response(respond, 502, &[], b"origin request failed", false).await?;
         drop(send_stream);
         return Ok(());
     }
     if let Err(e) = tokio::io::AsyncWriteExt::shutdown(&mut body_w).await {
-        warn!(error = format!("{e:#}"), "结束 origin h2 请求体失败，返回 502");
+        debug!(error = format!("{e:#}"), "结束 origin h2 请求体失败，返回 502");
         metrics::track_error();
         let send_stream = write_h2_response(respond, 502, &[], b"origin request failed", false).await?;
         drop(send_stream);
@@ -658,7 +658,7 @@ async fn serve_http_h2_origin(
     let (head, mut resp_body) = match crate::origin_h2::wait_response(resp_fut).await {
         Ok(x) => x,
         Err(e) => {
-            warn!(error = format!("{e:#}"), "origin h2 响应失败，返回 502");
+            debug!(error = format!("{e:#}"), "origin h2 响应失败，返回 502");
             metrics::track_error();
             let send_stream = write_h2_response(respond, 502, &[], b"origin request failed", false).await?;
             drop(send_stream);
@@ -759,7 +759,7 @@ async fn serve_websocket(
     let mut upstream = match endpoint.connect(tls, settings).await {
         Ok(s) => s,
         Err(e) => {
-            warn!(endpoint = ?endpoint, error = %e, "连接 origin 失败，返回 502");
+            debug!(endpoint = ?endpoint, error = %e, "连接 origin 失败，返回 502");
             metrics::track_error();
             let send_stream = write_h2_response(respond, 502, &[], b"origin request failed", false).await?;
             drop(send_stream);
@@ -773,7 +773,7 @@ async fn serve_websocket(
     let head = read_response_head(&mut upstream.reader).await?;
     let (status, resp_headers, _) = parse_http_response(&head)?;
     if status != 101 {
-        warn!(status, "origin 未返回 101，WebSocket 升级失败");
+        debug!(status, "origin 未返回 101，WebSocket 升级失败");
         let send_stream =
             write_h2_response(respond, status, &resp_headers, b"", false).await?;
         drop(send_stream);
@@ -812,14 +812,14 @@ async fn serve_tcp_tunnel(
             s
         }
         Ok(Err(e)) => {
-            warn!(origin = %host, port, error = %e, "连接 TCP origin 失败，返回 502");
+            debug!(origin = %host, port, error = %e, "连接 TCP origin 失败，返回 502");
             metrics::track_error();
             let send_stream = write_h2_response(respond, 502, &[], b"origin request failed", false).await?;
             drop(send_stream);
             return Ok(());
         }
         Err(_) => {
-            warn!(origin = %host, port, "连接 TCP origin 超时，返回 502");
+            debug!(origin = %host, port, "连接 TCP origin 超时，返回 502");
             metrics::track_error();
             let send_stream = write_h2_response(respond, 502, &[], b"origin connect timeout", false).await?;
             drop(send_stream);

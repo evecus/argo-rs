@@ -261,7 +261,7 @@ async fn serve_http(reader: &mut EdgeReader, writer: &mut EdgeWriter, info: Requ
         match buffer_edge_body(&mut *reader).await {
             Ok(b) => Some(b),
             Err(e) => {
-                warn!(error = format!("{e:#}"), "缓冲请求体失败，返回 502");
+                debug!(error = format!("{e:#}"), "缓冲请求体失败，返回 502");
                 write_error(writer, 502, &format!("origin 请求失败: {e:#}")).await?;
                 return Ok(());
             }
@@ -277,7 +277,7 @@ async fn serve_http(reader: &mut EdgeReader, writer: &mut EdgeWriter, info: Requ
     let mut conn = match request_origin(&info, &head).await {
         Ok(c) => c,
         Err(e) => {
-            warn!(error = format!("{e:#}"), "origin 请求失败，返回 502");
+            debug!(error = format!("{e:#}"), "origin 请求失败，返回 502");
             write_error(writer, 502, &format!("origin 请求失败: {e:#}")).await?;
             return Ok(());
         }
@@ -290,7 +290,7 @@ async fn serve_http(reader: &mut EdgeReader, writer: &mut EdgeWriter, info: Requ
             Ok(h) if h.status >= 200 => return respond(writer, &info, conn, h).await,
             Ok(_) => {} // 1xx：继续发送请求体
             Err(e) => {
-                warn!(error = format!("{e:#}"), "等待 origin 响应（100 Continue）失败，返回 502");
+                debug!(error = format!("{e:#}"), "等待 origin 响应（100 Continue）失败，返回 502");
                 write_error(writer, 502, &format!("origin 请求失败: {e:#}")).await?;
                 return Ok(());
             }
@@ -308,7 +308,7 @@ async fn serve_http(reader: &mut EdgeReader, writer: &mut EdgeWriter, info: Requ
     };
     if let Err(e) = sent {
         // 响应头尚未发出，仍可回 502。
-        warn!(error = format!("{e:#}"), "转发请求体失败，返回 502");
+        debug!(error = format!("{e:#}"), "转发请求体失败，返回 502");
         write_error(writer, 502, &format!("origin 请求失败: {e:#}")).await?;
         return Ok(());
     }
@@ -324,13 +324,13 @@ async fn serve_http(reader: &mut EdgeReader, writer: &mut EdgeWriter, info: Requ
             let mut fresh = match info.endpoint.connect(info.tls.as_ref(), &info.settings).await {
                 Ok(c) => c,
                 Err(e2) => {
-                    warn!(error = format!("{e2:#}"), "origin 请求失败，返回 502");
+                    debug!(error = format!("{e2:#}"), "origin 请求失败，返回 502");
                     write_error(writer, 502, &format!("origin 请求失败: {e2:#}")).await?;
                     return Ok(());
                 }
             };
             if let Err(e2) = send_head(&mut fresh, &head).await {
-                warn!(error = format!("{e2:#}"), "origin 请求失败，返回 502");
+                debug!(error = format!("{e2:#}"), "origin 请求失败，返回 502");
                 write_error(writer, 502, &format!("origin 请求失败: {e2:#}")).await?;
                 return Ok(());
             }
@@ -340,14 +340,14 @@ async fn serve_http(reader: &mut EdgeReader, writer: &mut EdgeWriter, info: Requ
                     h
                 }
                 Err(e2) => {
-                    warn!(error = format!("{e2:#}"), "origin 请求失败，返回 502");
+                    debug!(error = format!("{e2:#}"), "origin 请求失败，返回 502");
                     write_error(writer, 502, &format!("origin 请求失败: {e2:#}")).await?;
                     return Ok(());
                 }
             }
         }
         Err(e) => {
-            warn!(error = format!("{e:#}"), "origin 请求失败，返回 502");
+            debug!(error = format!("{e:#}"), "origin 请求失败，返回 502");
             write_error(writer, 502, &format!("origin 请求失败: {e:#}")).await?;
             return Ok(());
         }
@@ -369,7 +369,7 @@ async fn serve_http_h2_origin(
         match buffer_edge_body(&mut *reader).await {
             Ok(b) => Some(b),
             Err(e) => {
-                warn!(error = format!("{e:#}"), "缓冲请求体失败，返回 502");
+                debug!(error = format!("{e:#}"), "缓冲请求体失败，返回 502");
                 write_error(writer, 502, &format!("origin 请求失败: {e:#}")).await?;
                 return Ok(());
             }
@@ -401,7 +401,7 @@ async fn serve_http_h2_origin(
     {
         Ok(x) => x,
         Err(e) => {
-            warn!(error = format!("{e:#}"), "origin h2 请求失败，返回 502");
+            debug!(error = format!("{e:#}"), "origin h2 请求失败，返回 502");
             write_error(writer, 502, &format!("origin 请求失败: {e:#}")).await?;
             return Ok(());
         }
@@ -420,12 +420,12 @@ async fn serve_http_h2_origin(
         }
     };
     if let Err(e) = sent {
-        warn!(error = format!("{e:#}"), "转发请求体失败，返回 502");
+        debug!(error = format!("{e:#}"), "转发请求体失败，返回 502");
         write_error(writer, 502, &format!("origin 请求失败: {e:#}")).await?;
         return Ok(());
     }
     if let Err(e) = TokioWriteExt::shutdown(&mut body_w).await {
-        warn!(error = format!("{e:#}"), "结束 origin h2 请求体失败，返回 502");
+        debug!(error = format!("{e:#}"), "结束 origin h2 请求体失败，返回 502");
         write_error(writer, 502, &format!("origin 请求失败: {e:#}")).await?;
         return Ok(());
     }
@@ -433,7 +433,7 @@ async fn serve_http_h2_origin(
     let (head, mut resp_body) = match crate::origin_h2::wait_response(resp_fut).await {
         Ok(x) => x,
         Err(e) => {
-            warn!(error = format!("{e:#}"), "origin h2 响应失败，返回 502");
+            debug!(error = format!("{e:#}"), "origin h2 响应失败，返回 502");
             write_error(writer, 502, &format!("origin 请求失败: {e:#}")).await?;
             return Ok(());
         }
@@ -610,7 +610,7 @@ async fn serve_websocket(
     {
         Ok(s) => s,
         Err(e) => {
-            warn!(endpoint = ?info.endpoint, error = %e, "连接 origin 失败，返回 502");
+            debug!(endpoint = ?info.endpoint, error = %e, "连接 origin 失败，返回 502");
             write_error(writer, 502, &format!("origin 请求失败: {e}")).await?;
             return Ok(());
         }
@@ -642,7 +642,7 @@ async fn serve_websocket(
     let head = read_response_head(&mut upstream.reader).await?;
     let (status, response_headers, _) = parse_http_response(&head)?;
     if status != 101 {
-        warn!(status, "origin 未返回 101，WebSocket 升级失败");
+        debug!(status, "origin 未返回 101，WebSocket 升级失败");
         write_connect_response(writer, status, &response_headers).await?;
         writer.flush().await?;
         return Ok(());
@@ -737,12 +737,12 @@ async fn serve_tcp_tunnel(
             s
         }
         Ok(Err(e)) => {
-            warn!(origin = %host, port, error = %e, "连接 TCP origin 失败，返回 502");
+            debug!(origin = %host, port, error = %e, "连接 TCP origin 失败，返回 502");
             write_error(writer, 502, &format!("origin 请求失败: {e}")).await?;
             return Ok(());
         }
         Err(_) => {
-            warn!(origin = %host, port, "连接 TCP origin 超时，返回 502");
+            debug!(origin = %host, port, "连接 TCP origin 超时，返回 502");
             write_error(writer, 502, "origin connect timeout").await?;
             return Ok(());
         }

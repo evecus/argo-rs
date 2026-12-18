@@ -2,8 +2,7 @@ name: Android ci
 
 on:
   workflow_dispatch:
-  push:
-    branches: [main, master]
+  
 
 env:
   CARGO_TERM_COLOR: always

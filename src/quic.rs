@@ -73,7 +73,7 @@ pub async fn run(
                 let (send, recv) = match stream {
                     Ok(s) => s,
                     Err(e) => {
-                        warn!(%e, "edge 关闭了 QUIC 连接");
+                        info!(%e, "edge 关闭了 QUIC 连接");
                         edge_closed = true;
                         break;
                     }

@@ -38,7 +38,7 @@ use tokio::task::LocalSet;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 use token::TunnelToken;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Mode {
@@ -87,7 +87,8 @@ struct Args {
     /// 优雅退出宽限期：注销后等在途请求跑完的时间（官方 --grace-period 默认 30s）
     #[arg(long)]
     grace_period: Option<String>,
-    /// 日志级别（trace/debug/info/warn/error，官方 --loglevel 默认 info）
+    /// 日志级别（trace/debug/info/warn/error 或 EnvFilter 表达式，默认 info；
+    /// 也可用环境变量 RUST_LOG 指定，优先级：命令行 > 配置文件 > RUST_LOG > info）
     #[arg(long)]
     loglevel: Option<String>,
     /// 日志写入文件（官方 --logfile）
@@ -122,10 +123,21 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogFileWriter {
     }
 }
 
-// 不再限制 worker 线程数：默认按可用 CPU 核数创建 tokio worker，
-// 大流量场景下 HTTP/WebSocket 代理任务可以充分并行。
 #[tokio::main]
 async fn main() -> Result<()> {
+    let result = run().await;
+    // 所有致命错误统一以 ERROR 级别记录（此前只能看到 Rust 运行时的无级别
+    // "Error: ..." 输出，按日志级别过滤时会漏掉）。日志初始化之前的错误
+    // （如配置文件解析失败）仍只能由运行时打印，因为此时尚无 subscriber。
+    if let Err(e) = &result {
+        error!(error = format!("{e:#}"), "argo-rs 致命错误，进程退出");
+    }
+    result
+}
+
+// 不再限制 worker 线程数：默认按可用 CPU 核数创建 tokio worker，
+// 大流量场景下 HTTP/WebSocket 代理任务可以充分并行。
+async fn run() -> Result<()> {
     let args = Args::parse();
 
     // ── 运行模式：token / 本地配置文件 / Quick Tunnel ──
@@ -157,7 +169,11 @@ async fn main() -> Result<()> {
     let pick = |cli: &Option<String>, f: fn(&local::LocalConfig) -> Option<String>| -> Option<String> {
         cli.clone().or_else(|| cfg.as_ref().and_then(f))
     };
-    let loglevel = pick(&args.loglevel, |c| c.loglevel.clone()).unwrap_or_else(|| "info".into());
+    // 优先级：--loglevel > config.yml > RUST_LOG > info。
+    // 旧实现把 loglevel 兜底成 "info" 后 EnvFilter::try_new 永远成功，导致 RUST_LOG 形同虚设。
+    let loglevel = pick(&args.loglevel, |c| c.loglevel.clone())
+        .or_else(|| std::env::var("RUST_LOG").ok().filter(|s| !s.trim().is_empty()))
+        .unwrap_or_else(|| "info".into());
     let logfile = args.logfile.clone().or_else(|| cfg.as_ref().and_then(|c| c.logfile.clone()));
     let protocol_str = pick(&args.protocol, |c| c.protocol.clone()).unwrap_or_else(|| "auto".into());
     let region = pick(&args.region, |c| c.region.clone());
@@ -174,7 +190,10 @@ async fn main() -> Result<()> {
     let filter = tracing_subscriber::EnvFilter::try_new(&loglevel)
         .or_else(|_| tracing_subscriber::EnvFilter::try_from_default_env())
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    let builder = tracing_subscriber::fmt().with_env_filter(filter);
+    // 禁用 ANSI 颜色：stderr 被 systemd/journald 捕获时，颜色转义符会让
+    // journalctl 把整行日志折叠成 "[182B blob data]"（tracing-subscriber 的
+    // ANSI 开关只看 NO_COLOR，不检测是否终端）。
+    let builder = tracing_subscriber::fmt().with_env_filter(filter).with_ansi(false);
     match &logfile {
         Some(path) => {
             let file = std::fs::OpenOptions::new()
