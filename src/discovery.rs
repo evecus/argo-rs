@@ -77,7 +77,7 @@ pub struct EdgePool {
 impl EdgePool {
     pub fn new(regions: Vec<Vec<SocketAddr>>) -> Self {
         assert!(!regions.is_empty() && regions.iter().all(|r| !r.is_empty()));
-        Self { regions, used: Mutex::new(HashMap::new()) }
+        Self { regions: Mutex::new(regions), used: Mutex::new(HashMap::new()) }
     }
 
     /// 可用 edge 地址总数（各 region 之和）。
