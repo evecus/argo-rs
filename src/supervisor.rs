@@ -79,7 +79,7 @@ fn should_fallback(use_quic: bool, protocol: Protocol, failures: u32) -> bool {
 /// 重连永远撞同一批 IP；重新发现等价于"自动换一批 IP"，无需人工重启。
 /// 节流窗口内多条连接的触发会合并为一次实际查询。
 async fn maybe_rediscover_edges(shared: &Shared, failures: u32) {
-    if failures == 0 || failures % REDISCOVER_AFTER_FAILURES != 0 {
+    if failures == 0 || !failures.is_multiple_of(REDISCOVER_AFTER_FAILURES) {
         return;
     }
     {

@@ -13,8 +13,11 @@ use tracing::warn;
 /// 环境下依然可用）。
 ///
 /// 根证书池全进程只构建一次，ClientConfig 按 ALPN 缓存，重连时不再重读系统证书库。
+/// ALPN 配置缓存：key 为 ALPN 协议列表，value 为共享的 ClientConfig。
+type AlpnConfigCache = Mutex<HashMap<Vec<Vec<u8>>, Arc<rustls::ClientConfig>>>;
+
 pub fn build_client_config(alpn: Vec<Vec<u8>>) -> Result<Arc<rustls::ClientConfig>> {
-    static CACHE: OnceLock<Mutex<HashMap<Vec<Vec<u8>>, Arc<rustls::ClientConfig>>>> = OnceLock::new();
+    static CACHE: OnceLock<AlpnConfigCache> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Some(c) = cache.lock().unwrap().get(&alpn) {
         return Ok(c.clone());
